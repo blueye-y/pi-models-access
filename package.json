@@ -1,7 +1,7 @@
 {
   "name": "pi-alibaba-models",
-  "version": "1.0.14",
-  "description": "The complete Alibaba provider for pi — Plan subscription + Cloud pay-per-token, International + China endpoints, Anthropic + OpenAI shapes, native thinking levels. Qwen 3.7 Max, Qwen 3.7 Plus, Qwen 3.6 Max, Qwen 3.6 Plus, DeepSeek V4 Pro, Kimi K2.6, GLM-5, MiniMax M2.5.",
+  "version": "1.1.0",
+  "description": "Complete model providers for pi — Alibaba Model Studio (Plan subscription + Cloud pay-per-token, Anthropic + OpenAI + Responses API shapes, native thinking levels. Qwen 3.8/3.7/3.6, DeepSeek V4, Kimi K2.6/K2.7, GLM-5.1/5.2, MiniMax M2.5) and DeepSeek official API (Completions / Anthropic / Responses API modes, dynamic model list, balance query, vision).",
   "author": "Francesco Frapporti <effedue@gmail.com>",
   "license": "MIT",
   "type": "module",
@@ -20,12 +20,14 @@
     "alibaba",
     "model-studio",
     "dashscope",
+    "deepseek",
+    "deepseek-api",
     "qwen",
     "qwen3",
-    "deepseek",
     "kimi",
     "glm",
     "minimax",
+    "responses-api",
     "anthropic",
     "openai",
     "ai",
@@ -46,7 +48,8 @@
   ],
   "pi": {
     "extensions": [
-      "extensions/alibaba.ts"
+      "extensions/alibaba.ts",
+      "extensions/deepseek.ts"
     ],
     "image": "https://fcskjxapefiqdclrvbtw.supabase.co/storage/v1/object/public/public-sentia/banners/pi-alibaba-models-banner.jpg"
   },
@@ -59,8 +62,10 @@
     }
   },
   "devDependencies": {
+    "@earendil-works/pi-ai": "*",
     "@earendil-works/pi-coding-agent": "*",
     "@types/node": "^22.0.0",
+    "typebox": "*",
     "typescript": "^6.0.3"
   }
 }

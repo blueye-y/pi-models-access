@@ -15,18 +15,33 @@ const MODELS_CACHE_TTL_MS = 4 * 60 * 60 * 1000;
 const DEFAULT_PLAN_OPENAI = "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1";
 const DEFAULT_PLAN_ANTHROPIC = "https://token-plan.ap-southeast-1.maas.aliyuncs.com/apps/anthropic";
 const DEFAULT_CLOUD_DOMAIN = "dashscope-intl.aliyuncs.com";
+const DEFAULT_CLOUD_US_DOMAIN = "dashscope-us.aliyuncs.com";
+const DEFAULT_CLOUD_CN_DOMAIN = "dashscope.aliyuncs.com";
 
+// Workspace-specific domains (recommended by Alibaba for Beijing/Singapore;
+// required for Japan/Frankfurt). {wsid} = the Model Studio business-space ID.
+const workspaceDomain = (wsid: string, region: string) => `${wsid}.${region}.maas.aliyuncs.com`;
+const WSID_BEIJING = "cn-beijing";
+const WSID_SINGAPORE = "ap-southeast-1";
+const WSID_TOKYO = "ap-northeast-1";
+const WSID_FRANKFURT = "eu-central-1";
+const WSID_US = "us-east-1";
+const DEFAULT_CLOUD_HK_DOMAIN = "cn-hongkong.dashscope.aliyuncs.com";
 // ── Config / auth helpers ─────────────────────────────────────────────
 interface AlibabaConfig {
   planOpenAI?: string;
   planAnthropic?: string;
   cloudDomain?: string;
-  cloudApiFormat?: "anthropic-messages" | "openai-completions";
+  cloudApiFormat?: "anthropic-messages" | "openai-completions" | "openai-responses";
   // Override the context-window shown on a model's card in the picker.
   // Keyed by exact model id (e.g. "qwen3.7-plus"); the special key "*" applies
   // to every model that has no explicit entry. Values are token counts.
   // Useful when the inferred size is wrong for a brand-new model.
   contextWindowOverrides?: Record<string, number>;
+  // When true (default), the Cloud catalog is filtered to the models the
+  // account is authorized to call (GET /api/v1/models/permissions) whenever
+  // that endpoint is reachable. Set to false to always show the full catalog.
+  cloudAuthorizedOnly?: boolean;
 }
 
 const readJSON = <T>(p: string, fallback: T): T => {
@@ -38,15 +53,28 @@ const writeJSON = (p: string, data: unknown) => {
 };
 const loadConfig = (): AlibabaConfig => readJSON<AlibabaConfig>(CONFIG_PATH, {});
 const saveConfig = (c: AlibabaConfig) => writeJSON(CONFIG_PATH, c);
-const readAuth = (): Record<string, any> => readJSON<Record<string, any>>(AUTH_PATH, {});
-const writeAuth = (a: Record<string, any>) => writeJSON(AUTH_PATH, a);
+// auth.json entries: api_key ({type,key}) or oauth ({type,access,refresh,expires}).
+interface AuthEntry {
+  type?: string;
+  key?: string;
+  access?: string;
+  refresh?: string;
+  expires?: number;
+}
+const readAuth = (): Record<string, AuthEntry> => readJSON<Record<string, AuthEntry>>(AUTH_PATH, {});
+const writeAuth = (a: Record<string, AuthEntry>) => writeJSON(AUTH_PATH, a);
 
 // ── Plan model definitions ────────────────────────────────────────────
 // Anthropic-compatible by default; deepseek forced to openai-completions.
 interface PlanModelDef {
   id: string; name: string; reasoning: boolean; contextWindow: number; maxTokens: number;
-  input: ("text" | "image")[]; compat?: { thinkingFormat: "qwen" }; openaiOnly?: boolean;
+  input: ("text" | "image")[];
+  compat?: { thinkingFormat: "qwen"; supportsReasoningEffort?: boolean; supportsDeveloperRole?: boolean; supportsStore?: boolean };
+  thinkingLevelMap?: Record<string, string | null>;
+  openaiOnly?: boolean;
 }
+
+type CloudApiFormat = "anthropic-messages" | "openai-completions" | "openai-responses";
 
 // ── Plan model fetch + parse + cache ──────────────────────────────────
 interface PlanCache { fetchedAt: number; source: string; models: PlanModelDef[]; }
@@ -57,7 +85,7 @@ interface PlanCache { fetchedAt: number; source: string; models: PlanModelDef[];
 // and Cloud code paths route through these helpers so they never drift
 // apart. Context windows are corrected here as new models ship.
 const isVisionModel = (id: string): boolean =>
-  /vl|vision/i.test(id) || /^qwen3\.\d+-plus\b/i.test(id) || /kimi/i.test(id);
+  /vl|vision/i.test(id) || /^qwen3\.\d+-plus\b/i.test(id) || /^qwen3\.8\b/i.test(id) || /kimi/i.test(id);
 
 const isReasoningModel = (id: string): boolean =>
   /qwq|max|thinking|deepseek|minimax|kimi|glm|3\.[5-9]/i.test(id);
@@ -86,19 +114,77 @@ const inferContextWindow = (id: string, overrides?: Record<string, number>): num
   return 131072;
 };
 
+// Infer max output tokens (the picker ceiling) from model id. Mirrors the
+// values pi's native qwen-token-plan catalog ships (generated from live API data).
+const inferMaxTokens = (id: string): number => {
+  if (/^deepseek-?v4/i.test(id)) return 384000;
+  if (/^qwen3\.\d+-max\b/i.test(id)) return 131072;
+  if (/^glm-?5\.2\b/i.test(id)) return 131072;
+  if (/^glm-?5\.1\b/i.test(id)) return 128000;
+  if (/^glm-?5\b/i.test(id)) return 16384;
+  if (/^qwen3\./i.test(id)) return 65536;
+  if (/^kimi-k2\.([6-9]|\d{2,})/i.test(id)) return 262144;
+  if (/^kimi/i.test(id)) return 98304;
+  if (/^minimax/i.test(id)) return 32768;
+  return 16384;
+};
+
+// reasoning_effort maps (only meaningful on openai-completions). Values mirror
+// pi's native qwen-token-plan catalog: qwen3.8-max exposes low/medium/xhigh,
+// while deepseek-v4 and glm-5.x expose high/max. Other reasoning models keep
+// thinking always-on with no effort knob ({ off: null } hides the off level).
+const QWEN38_EFFORT_MAP: Record<string, string | null> = {
+  minimal: null, low: "low", medium: "medium", high: null, xhigh: "xhigh", max: null,
+};
+const DEEPSEEK_GLM_EFFORT_MAP: Record<string, string | null> = {
+  minimal: null, low: null, medium: null, high: "high", xhigh: null, max: "max",
+};
+// Responses API: reasoning.effort accepts none/minimal/low/medium/high (doc:
+// help.aliyun.com/zh/model-studio/compatibility-with-openai-responses-api).
+// xhigh/max are not defined there, so they're hidden; default (no level) = "none".
+const RESPONSES_EFFORT_MAP: Record<string, string | null> = {
+  minimal: "minimal", low: "low", medium: "medium", high: "high", xhigh: null, max: null,
+};
+
+function thinkingConfigFor(id: string, api: string):
+  { thinkingLevelMap: Record<string, string | null>; compat: { thinkingFormat: "qwen"; supportsReasoningEffort?: boolean; supportsDeveloperRole?: boolean; supportsStore?: boolean } } {
+  const baseCompat = {
+    thinkingFormat: "qwen" as const,
+    supportsDeveloperRole: false, // Qwen wants "system", not "developer"
+    supportsStore: false,
+  };
+  if (api === "openai-completions") {
+    if (/^qwen3\.8\b/i.test(id)) {
+      return { thinkingLevelMap: QWEN38_EFFORT_MAP, compat: { ...baseCompat, supportsReasoningEffort: true } };
+    }
+    if (/^deepseek-?v4/i.test(id) || /^glm-?5\.\d/i.test(id)) {
+      return { thinkingLevelMap: DEEPSEEK_GLM_EFFORT_MAP, compat: { ...baseCompat, supportsReasoningEffort: true } };
+    }
+  }
+  if (api === "openai-responses") {
+    // reasoning.effort on the Responses API — mapped to Bailian's documented values.
+    return { thinkingLevelMap: RESPONSES_EFFORT_MAP, compat: baseCompat };
+  }
+  // anthropic-messages / other: no reasoning_effort, thinking stays on.
+  return { thinkingLevelMap: { off: null }, compat: baseCompat };
+}
+
 // Heuristic: turn a bare model id (from /v1/models API) into a full PlanModelDef.
 function inferPlanDef(id: string, overrides?: Record<string, number>): PlanModelDef {
   const openaiOnly = /deepseek/i.test(id);
   const isVision = isVisionModel(id);
   const isReasoning = isReasoningModel(id);
+  const api = openaiOnly ? "openai-completions" : "anthropic-messages";
+  const tc = isReasoning ? thinkingConfigFor(id, api) : undefined;
   return {
     id,
     name: prettyName(id),
     reasoning: isReasoning,
     input: isVision ? ["text", "image"] : ["text"],
     contextWindow: inferContextWindow(id, overrides),
-    maxTokens: openaiOnly ? 16384 : 65536,
-    compat: isReasoning ? { thinkingFormat: "qwen" } : undefined,
+    maxTokens: inferMaxTokens(id),
+    compat: tc?.compat,
+    thinkingLevelMap: tc?.thinkingLevelMap,
     openaiOnly,
   };
 }
@@ -170,7 +256,7 @@ function buildPlanModels(defs: PlanModelDef[], openaiUrl: string, anthropicUrl: 
     return {
       id: m.id, name: m.name, reasoning: m.reasoning, input: m.input,
       contextWindow: m.contextWindow, maxTokens: m.maxTokens, compat: m.compat,
-      thinkingLevelMap: m.reasoning ? { off: null } : undefined,
+      thinkingLevelMap: m.thinkingLevelMap,
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       baseUrl: useOpenAI ? openaiUrl : anthropicUrl,
       api: (useOpenAI ? "openai-completions" : "anthropic-messages") as "anthropic-messages" | "openai-completions",
@@ -179,9 +265,94 @@ function buildPlanModels(defs: PlanModelDef[], openaiUrl: string, anthropicUrl: 
 }
 
 // ── Cloud builders ────────────────────────────────────────────────────
-interface CloudCache { fetchedAt: number; domain: string; models: ProviderModelConfig[]; }
+interface CloudCache { fetchedAt: number; domain: string; models: ProviderModelConfig[]; authorizedOnly?: boolean; }
 
-async function fetchCloudModels(domain: string, apiKey: string, _force = false): Promise<ProviderModelConfig[]> {
+interface ApiV1Model {
+  model: string;
+  name?: string;
+  capabilities?: string[];
+  inference_metadata?: { request_modality?: string[]; response_modality?: string[] };
+  model_info?: {
+    context_window?: number | null;
+    max_output_tokens?: number | null;
+  };
+  prices?: Array<{
+    range_name?: string;
+    prices?: Array<{ type?: string; price?: string; price_unit?: string }>;
+  }>;
+}
+
+// Parse per-1M-token input/output prices from /api/v1/models. Bailian prices are
+// in CNY per million tokens; pi's cost fields are also per 1M tokens, so the
+// numbers carry over directly (same convention as other CN providers).
+function parseApiV1Prices(prices: ApiV1Model["prices"]): { input: number; output: number } {
+  const out = { input: 0, output: 0 };
+  if (!prices?.length) return out;
+  const range = prices.find((p) => p.range_name === "Default") ?? prices[0];
+  for (const item of range?.prices ?? []) {
+    if (!item.type || !item.price || !/百万/i.test(item.price_unit ?? "")) continue;
+    const n = Number(item.price);
+    if (!Number.isFinite(n) || n <= 0) continue;
+    if (/input/i.test(item.type)) out.input = n;
+    else if (/output/i.test(item.type)) out.output = n;
+  }
+  return out;
+}
+
+// Primary Cloud catalog: the DashScope native API GET /api/v1/models returns
+// real context windows, max tokens, capabilities (Reasoning / VU) and pricing —
+// far richer than the compatible-mode /models endpoint (id + name only).
+// Returns null when the endpoint isn't available on this domain, so the caller
+// falls back to the compatible-mode catalog.
+async function fetchCloudModelsV1(domain: string, apiKey: string): Promise<ProviderModelConfig[] | null> {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), 8000);
+  try {
+    const models: ProviderModelConfig[] = [];
+    // Safety net for models mis-tagged as TG (image/audio/video/embed etc.).
+    const exclude = /(image|audio|video|tts|asr|embed|vector|rerank|wan|omni|livetranslate|realtime|3d|face)/i;
+    for (let page = 1; page <= 5; page++) {
+      const params = new URLSearchParams({ capabilities: "TG", page_no: String(page), page_size: "100" });
+      const res = await fetch(`https://${domain}/api/v1/models?${params}`, {
+        headers: { Authorization: `Bearer ${apiKey}` },
+        signal: ctrl.signal,
+      });
+      if (!res.ok) return null; // endpoint missing on this domain → fall back
+      const json = (await res.json()) as { output?: { total?: number; models?: ApiV1Model[] } };
+      const output = json.output;
+      if (!output?.models?.length) break;
+      const overrides = loadConfig().contextWindowOverrides;
+      for (const m of output.models) {
+        if (!m.model || exclude.test(m.model)) continue;
+        const caps = m.capabilities ?? [];
+        const reqMod = m.inference_metadata?.request_modality ?? [];
+        const ctx = m.model_info?.context_window;
+        const maxOut = m.model_info?.max_output_tokens;
+        const price = parseApiV1Prices(m.prices);
+        models.push({
+          id: m.model,
+          name: m.name || m.model,
+          reasoning: caps.includes("Reasoning"),
+          input: reqMod.includes("Image") || caps.includes("VU")
+            ? (["text", "image"] as ("text" | "image")[])
+            : (["text"] as ("text" | "image")[]),
+          cost: { input: price.input, output: price.output, cacheRead: 0, cacheWrite: 0 },
+          contextWindow: typeof ctx === "number" && ctx > 0 ? ctx : inferContextWindow(m.model, overrides),
+          maxTokens: typeof maxOut === "number" && maxOut > 0 ? maxOut : inferMaxTokens(m.model),
+        });
+      }
+      if (models.length >= (output.total ?? 0) || output.models.length < 100) break;
+    }
+    return models.length ? models : null;
+  } catch {
+    return null;
+  } finally { clearTimeout(t); }
+}
+
+// Fallback: the old compatible-mode /models endpoint (id + name only, so all
+// capabilities are inferred from the id). Kept for domains/regions where the
+// native /api/v1/models endpoint isn't exposed.
+async function fetchCloudModelsCompat(domain: string, apiKey: string): Promise<ProviderModelConfig[]> {
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), 4000);
   try {
@@ -207,24 +378,168 @@ async function fetchCloudModels(domain: string, apiKey: string, _force = false):
           input: isVision ? (["text", "image"] as ("text" | "image")[]) : (["text"] as ("text" | "image")[]),
           cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
           contextWindow: inferContextWindow(m.id, overrides),
-          maxTokens: 8192,
-          compat: isReasoning ? { thinkingFormat: "qwen" as const } : undefined,
+          maxTokens: inferMaxTokens(m.id),
         };
       });
-    const cache: CloudCache = { fetchedAt: Date.now(), domain, models };
-    writeJSON(CLOUD_CACHE_PATH, cache);
     return models;
   } finally { clearTimeout(t); }
 }
 
-function buildCloudModels(models: ProviderModelConfig[], domain: string, fmt: string): ProviderModelConfig[] {
+// Model-authorization set for the current business space (GET
+// /api/v1/models/permissions?authorization_scope=AUTHORIZED&action=INFERENCE).
+// Lets us hide catalog models the account cannot actually call (they'd 404 at
+// request time). Best-effort: returns null when the endpoint isn't available.
+async function fetchCloudAuthorizedModels(domain: string, apiKey: string): Promise<Set<string> | null> {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), 8000);
+  try {
+    const authorized = new Set<string>();
+    for (let page = 1; page <= 5; page++) {
+      const params = new URLSearchParams({
+        authorization_scope: "AUTHORIZED",
+        action: "INFERENCE",
+        page_no: String(page),
+        page_size: "200",
+      });
+      const res = await fetch(`https://${domain}/api/v1/models/permissions?${params}`, {
+        headers: { Authorization: `Bearer ${apiKey}` },
+        signal: ctrl.signal,
+      });
+      if (!res.ok) return null;
+      const json = (await res.json()) as {
+        output?: {
+          total?: number;
+          permissions?: Array<{ model?: string; permissions?: { inference?: boolean } }>;
+        };
+      };
+      const output = json.output;
+      if (!output?.permissions?.length) break;
+      for (const p of output.permissions) {
+        if (p.model && p.permissions?.inference) authorized.add(p.model);
+      }
+      if (output.permissions.length < 200) break;
+    }
+    return authorized.size ? authorized : null;
+  } catch {
+    return null;
+  } finally { clearTimeout(t); }
+}
+
+async function fetchCloudModels(domain: string, apiKey: string, _force = false): Promise<ProviderModelConfig[]> {
+  const v1 = await fetchCloudModelsV1(domain, apiKey);
+  if (v1) {
+    let models = v1;
+    let authorizedOnly = false;
+    // Filter to what the account can actually call — unless the user opted out
+    // or the permissions endpoint is unreachable (falls back to the full catalog).
+    if (loadConfig().cloudAuthorizedOnly !== false) {
+      const authorized = await fetchCloudAuthorizedModels(domain, apiKey);
+      if (authorized) {
+        const filtered = models.filter((m) => authorized.has(m.id));
+        if (filtered.length) {
+          models = filtered;
+          authorizedOnly = true;
+        }
+      }
+    }
+    const cache: CloudCache = { fetchedAt: Date.now(), domain, models, authorizedOnly };
+    writeJSON(CLOUD_CACHE_PATH, cache);
+    return models;
+  }
+  const models = await fetchCloudModelsCompat(domain, apiKey);
+  const cache: CloudCache = { fetchedAt: Date.now(), domain, models, authorizedOnly: false };
+  writeJSON(CLOUD_CACHE_PATH, cache);
+  return models;
+}
+
+// ── Cloud rate limits (GET /api/v1/models/limits) ─────────────────────
+// Read-only quota inspection for the current API key. Only documented on the
+// Beijing workspace domain so far, so it's best-effort: any failure surfaces a
+// hint pointing at {WorkspaceId}.cn-beijing.maas.aliyuncs.com.
+interface ApiV1QuotaLimit {
+  request_limit?: number | null;
+  request_limit_period?: number | null;
+  usage_limit?: number | null;
+  usage_limit_field?: string | null;
+  usage_limit_period?: number | null;
+  async_user_queue_limit?: number | null;
+  async_user_concurrency_limit?: number | null;
+}
+
+interface CloudQuotaInfo {
+  model: string;
+  modelLimit: ApiV1QuotaLimit;
+  hasWorkspaceLimit: boolean;
+}
+
+async function fetchCloudQuotas(domain: string, apiKey: string): Promise<Map<string, CloudQuotaInfo> | null> {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), 8000);
+  try {
+    const map = new Map<string, CloudQuotaInfo>();
+    let total = Infinity;
+    for (let page = 1; page <= 5 && map.size < total; page++) {
+      const params = new URLSearchParams({ page_no: String(page), page_size: "100" });
+      const res = await fetch(`https://${domain}/api/v1/models/limits?${params}`, {
+        headers: { Authorization: `Bearer ${apiKey}` },
+        signal: ctrl.signal,
+      });
+      if (!res.ok) return null;
+      const json = (await res.json()) as {
+        output?: {
+          total?: number;
+          quotas?: Array<{ model: string; model_limit?: ApiV1QuotaLimit | null; workspace_limit?: ApiV1QuotaLimit | null }>;
+        };
+      };
+      const output = json.output;
+      if (!output?.quotas?.length) break;
+      total = output.total ?? total;
+      for (const q of output.quotas) {
+        if (!q.model || !q.model_limit) continue;
+        map.set(q.model, { model: q.model, modelLimit: q.model_limit, hasWorkspaceLimit: !!q.workspace_limit });
+      }
+      if (output.quotas.length < 100) break;
+    }
+    return map.size ? map : null;
+  } catch {
+    return null;
+  } finally { clearTimeout(t); }
+}
+
+function formatQuota(q: CloudQuotaInfo): string {
+  const l = q.modelLimit;
+  // request_limit_period: 1 = per second (QPS), 60 = per minute (RPM).
+  let s = `${l.request_limit ?? 0} ${l.request_limit_period === 1 ? "req/s" : `req/${l.request_limit_period ?? 60}s`}`;
+  if (l.usage_limit != null && l.usage_limit_field && l.usage_limit_period != null) {
+    s += `; ${l.usage_limit.toLocaleString()} ${l.usage_limit_field}/per-${l.usage_limit_period}s`;
+  } else {
+    s += "; usage: none";
+  }
+  if (l.async_user_queue_limit != null || l.async_user_concurrency_limit != null) {
+    s += `; async queue ${l.async_user_queue_limit ?? "—"} / concurrency ${l.async_user_concurrency_limit ?? "—"}`;
+  }
+  if (q.hasWorkspaceLimit) s += "; workspace-limit set";
+  return s;
+}
+
+function buildCloudModels(models: ProviderModelConfig[], domain: string, fmt: CloudApiFormat): ProviderModelConfig[] {
   return models.map((m) => {
-    const useOpenAI = /deepseek/i.test(m.id) || fmt === "openai-completions";
+    // DeepSeek on the Anthropic-compat path tends to hang → keep it on chat
+    // completions there. With "openai-responses" DeepSeek follows the format:
+    // Bailian supports DeepSeek-V4 on the Responses API (Beijing/Singapore only).
+    const api = fmt === "anthropic-messages" && /deepseek/i.test(m.id)
+      ? ("openai-completions" as const)
+      : (fmt as "anthropic-messages" | "openai-completions" | "openai-responses");
+    const baseUrl = api === "anthropic-messages"
+      ? `https://${domain}/apps/anthropic`
+      : `https://${domain}/compatible-mode/v1`;
+    const tc = m.reasoning ? thinkingConfigFor(m.id, api) : undefined;
     return {
       ...m,
-      thinkingLevelMap: m.reasoning ? { off: null } : undefined,
-      baseUrl: useOpenAI ? `https://${domain}/compatible-mode/v1` : `https://${domain}/apps/anthropic`,
-      api: (useOpenAI ? "openai-completions" : "anthropic-messages") as "anthropic-messages" | "openai-completions",
+      thinkingLevelMap: tc?.thinkingLevelMap,
+      compat: tc?.compat,
+      baseUrl,
+      api,
     };
   });
 }
@@ -411,7 +726,7 @@ export default async function (pi: ExtensionAPI) {
   if (planKey) { try { planCreds = readAuth()["alibaba-plan"]; } catch {} }
   const planEndpoints = resolvePlanEndpoints(planCreds);
   const cloudDomain = config.cloudDomain || DEFAULT_CLOUD_DOMAIN;
-  const cloudFmt = config.cloudApiFormat || "anthropic-messages";
+  const cloudFmt: CloudApiFormat = config.cloudApiFormat || "anthropic-messages";
 
   if (planCreds?.access) planDefs = await loadPlanDefs(true, planCreds);
   if (cloudKey) cloudDefs = await loadCloudDefs(cloudDomain, cloudKey, true);
@@ -466,11 +781,16 @@ export default async function (pi: ExtensionAPI) {
   });
 
   // ── Cloud provider ─────────────────────────────────────────────────
+  // Provider-level default follows the selected format (used by models with no
+  // per-model override, e.g. the login seed before the live catalog loads).
+  const cloudDefaultApi = cloudFmt === "anthropic-messages" ? "anthropic-messages" : cloudFmt;
   pi.registerProvider("alibaba-cloud", {
     name: "Alibaba Cloud (API Key)",
-    baseUrl: `https://${cloudDomain}/apps/anthropic`,
+    baseUrl: cloudDefaultApi === "anthropic-messages"
+      ? `https://${cloudDomain}/apps/anthropic`
+      : `https://${cloudDomain}/compatible-mode/v1`,
     apiKey: "$DASHSCOPE_API_KEY",
-    api: "anthropic-messages",
+    api: cloudDefaultApi,
     authHeader: true,
     models: buildCloudModels(cloudDefs, cloudDomain, cloudFmt),
   });
@@ -495,7 +815,7 @@ export default async function (pi: ExtensionAPI) {
     const currentPlanCreds = readAuth()["alibaba-plan"];
     const ep = resolvePlanEndpoints(currentPlanCreds);
     const currentDomain = currentConfig.cloudDomain || DEFAULT_CLOUD_DOMAIN;
-    const currentFmt = currentConfig.cloudApiFormat || "anthropic-messages";
+    const currentFmt: CloudApiFormat = currentConfig.cloudApiFormat || "anthropic-messages";
 
     pi.registerProvider("alibaba-plan", {
       name: "Alibaba Model Studio Plan",
@@ -542,11 +862,14 @@ export default async function (pi: ExtensionAPI) {
       },
     });
 
+    const cloudDefaultApi = currentFmt === "anthropic-messages" ? "anthropic-messages" : currentFmt;
     pi.registerProvider("alibaba-cloud", {
       name: "Alibaba Cloud (API Key)",
-      baseUrl: `https://${currentDomain}/apps/anthropic`,
+      baseUrl: cloudDefaultApi === "anthropic-messages"
+        ? `https://${currentDomain}/apps/anthropic`
+        : `https://${currentDomain}/compatible-mode/v1`,
       apiKey: "$DASHSCOPE_API_KEY",
-      api: "anthropic-messages",
+      api: cloudDefaultApi,
       authHeader: true,
       models: buildCloudModels(cloudDefs, currentDomain, currentFmt),
     });
@@ -567,6 +890,8 @@ export default async function (pi: ExtensionAPI) {
         "Plan — Change Endpoints",
         "Cloud — Change Domain",
         "Cloud — Change API Format",
+        "Rate limits (Cloud)",
+        "Cloud — Authorized-only Filter",
         "Context Window — Override",
         "Reset all",
       ]);
@@ -597,6 +922,7 @@ export default async function (pi: ExtensionAPI) {
           `Cloud: ${cloudCred ? "logged in" : (process.env.DASHSCOPE_API_KEY ? "via $DASHSCOPE_API_KEY" : "not logged in")}`,
           `       Domain:    ${cfg.cloudDomain || DEFAULT_CLOUD_DOMAIN}`,
           `       Format:    ${cfg.cloudApiFormat || "anthropic-messages"}`,
+          `       Auth-only: ${cfg.cloudAuthorizedOnly === false ? "off" : "on (when endpoint available)"}${cloudCache?.authorizedOnly ? " — active (filtered list)" : ""}`,
           `       Models:    ${cloudDefs.length} (${cloudState})`,
         ];
         const overrides = cfg.contextWindowOverrides;
@@ -615,10 +941,10 @@ export default async function (pi: ExtensionAPI) {
           const planCred = readAuth()["alibaba-plan"];
           planDefs = await fetchPlanModels(true, planCred);
           let cloudCount = 0;
-          if (cloudCred?.key || cloudCred?.access) {
+          const cloudKey = cloudCred?.key || cloudCred?.access;
+          if (cloudKey) {
             const domain = cfg.cloudDomain || DEFAULT_CLOUD_DOMAIN;
-            const key = cloudCred.key || cloudCred.access;
-            cloudDefs = await fetchCloudModels(domain, key, true);
+            cloudDefs = await fetchCloudModels(domain, cloudKey, true);
             cloudCount = cloudDefs.length;
           }
           ctx.ui.notify(`Plan: ${planDefs.length} models. Cloud: ${cloudCount > 0 ? `${cloudCount} models` : "skipped (not logged in)"}.`, "info");
@@ -631,9 +957,11 @@ export default async function (pi: ExtensionAPI) {
 
       if (choice === "Re-login Plan") {
         if (!await ctx.ui.confirm("Wipe Plan credentials and re-login?", "Removes alibaba-plan from auth.json")) return;
-        // Use authStorage.remove() rather than fs.write — it persists AND updates pi's
-        // in-memory credential map, so /login's `• configured` label refreshes without restart.
-        ctx.modelRegistry.authStorage.remove("alibaba-plan");
+        // Wipe the credential from auth.json directly (pi's public extension API
+        // no longer exposes authStorage); the provider re-registers on reload.
+        const a = readAuth();
+        delete a["alibaba-plan"];
+        writeAuth(a);
         ctx.ui.notify("Plan credentials wiped. Run /login → Alibaba Model Studio Coding Plan.", "info");
         await ctx.reload();
         return;
@@ -641,7 +969,9 @@ export default async function (pi: ExtensionAPI) {
 
       if (choice === "Re-login Cloud") {
         if (!await ctx.ui.confirm("Wipe Cloud credentials and re-login?", "Removes alibaba-cloud from auth.json")) return;
-        ctx.modelRegistry.authStorage.remove("alibaba-cloud");
+        const a = readAuth();
+        delete a["alibaba-cloud"];
+        writeAuth(a);
         ctx.ui.notify("Cloud credentials wiped. Run /login → Use an API key → Alibaba Cloud (API Key).", "info");
         await ctx.reload();
         return;
@@ -656,12 +986,14 @@ export default async function (pi: ExtensionAPI) {
           // (which prefers credentials.refresh over config) picks up the new endpoints
           // for the existing logged-in session — otherwise the change only takes effect
           // after the user logs out + back in.
-          const currentPlan = ctx.modelRegistry.authStorage.get("alibaba-plan");
+          const auth = readAuth();
+          const currentPlan = auth["alibaba-plan"];
           if (currentPlan?.type === "oauth") {
-            ctx.modelRegistry.authStorage.set("alibaba-plan", {
+            auth["alibaba-plan"] = {
               ...currentPlan,
               refresh: JSON.stringify({ openai: o, anthropic: a }),
-            });
+            };
+            writeAuth(auth);
           }
           ctx.ui.notify("Plan endpoints updated.", "info");
           await ctx.reload();
@@ -671,12 +1003,32 @@ export default async function (pi: ExtensionAPI) {
 
       if (choice === "Cloud — Change Domain") {
         const sel = await ctx.ui.select("Cloud endpoint:", [
-          "International (dashscope-intl.aliyuncs.com)",
-          "China (dashscope.aliyuncs.com)",
+          `International (${DEFAULT_CLOUD_DOMAIN})`,
+          `China (${DEFAULT_CLOUD_CN_DOMAIN})`,
+          `US — Virginia (${DEFAULT_CLOUD_US_DOMAIN})`,
+          `Hong Kong (${DEFAULT_CLOUD_HK_DOMAIN})`,
+          "China — Beijing workspace domain…",
+          "Singapore workspace domain…",
+          "Japan — Tokyo workspace domain…",
+          "Germany — Frankfurt workspace domain…",
+          "US — workspace domain…",
           "Custom…",
         ]);
         if (!sel) return;
         let domain = sel.match(/\(([^)]+)\)/)?.[1] || "";
+        if (sel.endsWith("workspace domain…")) {
+          const wsid = (await ctx.ui.input("Model Studio business-space ID (see console → 业务空间详情):"))?.trim();
+          const region = sel.startsWith("China")
+            ? WSID_BEIJING
+            : sel.startsWith("Singapore")
+              ? WSID_SINGAPORE
+              : sel.startsWith("Japan")
+                ? WSID_TOKYO
+                : sel.startsWith("US")
+                  ? WSID_US
+                  : WSID_FRANKFURT;
+          if (wsid) domain = workspaceDomain(wsid, region);
+        }
         if (sel.startsWith("Custom")) domain = (await ctx.ui.input("Cloud domain:")) || "";
         if (domain) {
           cfg.cloudDomain = domain; saveConfig(cfg);
@@ -687,11 +1039,61 @@ export default async function (pi: ExtensionAPI) {
       }
 
       if (choice === "Cloud — Change API Format") {
-        const sel = await ctx.ui.select("Cloud API format:", ["Anthropic (recommended)", "OpenAI"]);
+        const sel = await ctx.ui.select("Cloud API format:", [
+          "Anthropic Messages (recommended)",
+          "OpenAI Chat Completions",
+          "OpenAI Responses (latest)",
+        ]);
         if (!sel) return;
-        cfg.cloudApiFormat = sel.startsWith("OpenAI") ? "openai-completions" : "anthropic-messages";
+        cfg.cloudApiFormat = sel.startsWith("Anthropic")
+          ? "anthropic-messages"
+          : sel.startsWith("OpenAI Responses")
+            ? "openai-responses"
+            : "openai-completions";
         saveConfig(cfg);
         ctx.ui.notify(`Cloud format: ${cfg.cloudApiFormat}`, "info");
+        await ctx.reload();
+        return;
+      }
+
+      if (choice === "Rate limits (Cloud)") {
+        const key = readCloudKey();
+        if (!key) {
+          ctx.ui.notify("Cloud not logged in — no key in auth.json and no $DASHSCOPE_API_KEY. Run /login first.", "error");
+          return;
+        }
+        const domain = cfg.cloudDomain || DEFAULT_CLOUD_DOMAIN;
+        const quotas = await fetchCloudQuotas(domain, key);
+        if (!quotas) {
+          ctx.ui.notify(
+            `Could not fetch rate limits from https://${domain}/api/v1/models/limits. ` +
+            "This endpoint is only documented on the Beijing workspace domain so far — set one via " +
+            "/alibaba → Cloud — Change Domain (e.g. {WorkspaceId}.cn-beijing.maas.aliyuncs.com) and retry.",
+            "error",
+          );
+          return;
+        }
+        // Focus the view on models the user can actually pick (the current Cloud
+        // catalog); the limits endpoint lists every model incl. image/video/embed.
+        const chatIds = cloudDefs.length > 1 ? new Set(cloudDefs.map((m) => m.id)) : null;
+        const entries = [...quotas.values()].filter((q) => !chatIds || chatIds.has(q.model)).sort((a, b) => a.model.localeCompare(b.model));
+        const MAX_SHOWN = 60;
+        const lines = [`Rate limits — ${domain} (showing ${Math.min(entries.length, MAX_SHOWN)} of ${quotas.size}):`];
+        for (const q of entries.slice(0, MAX_SHOWN)) lines.push(`  ${q.model}: ${formatQuota(q)}`);
+        if (entries.length > MAX_SHOWN) lines.push(`  … and ${entries.length - MAX_SHOWN} more`);
+        if (!entries.length) lines.push("  (no quotas for the current model list)");
+        ctx.ui.notify(lines.join("\n"), "info");
+        return;
+      }
+
+      if (choice === "Cloud — Authorized-only Filter") {
+        // Toggle the authorized-models filter. Only takes effect on the next
+        // Cloud catalog refresh (endpoint available on the Beijing workspace
+        // domain; elsewhere the filter is a no-op because the fetch fails).
+        const next = cfg.cloudAuthorizedOnly === false;
+        cfg.cloudAuthorizedOnly = next;
+        saveConfig(cfg);
+        ctx.ui.notify(`Cloud authorized-only filter: ${next ? "ON" : "OFF"} — reloading…`, "info");
         await ctx.reload();
         return;
       }
@@ -756,17 +1158,18 @@ export default async function (pi: ExtensionAPI) {
           "Wipes config, both auth entries, plan-models cache, and any alibaba-* entries in settings.json (enabledModels + defaultProvider/defaultModel if alibaba). Run before `pi remove` for a clean uninstall.",
         )) return;
         for (const p of [CONFIG_PATH, PLAN_CACHE_PATH, CLOUD_CACHE_PATH]) { try { fs.unlinkSync(p); } catch {} }
-        // Use authStorage.remove() so pi's in-memory credential cache stays in sync —
-        // otherwise /login's "• configured" label persists until pi is restarted.
+        // Strip the auth entries directly from auth.json.
+        const a = readAuth();
         for (const k of ["alibaba", "alibaba-plan", "alibaba-cloud", "alibaba-studio", "alibaba-token", "dashscope"]) {
-          ctx.modelRegistry.authStorage.remove(k);
+          delete a[k];
         }
+        writeAuth(a);
         // Also strip stale alibaba-* / dashscope-* model ids from settings.json enabledModels,
         // and clear defaultProvider/defaultModel if they reference alibaba (otherwise pi would
         // try to default-launch into a now-missing provider).
         try {
           const SETTINGS_PATH = path.join(HOME_DIR, "settings.json");
-          const s = readJSON<Record<string, any>>(SETTINGS_PATH, {});
+          const s = readJSON<{ enabledModels?: string[]; defaultProvider?: string; defaultModel?: string }>(SETTINGS_PATH, {});
           let touched = false;
           if (Array.isArray(s.enabledModels)) {
             const before = s.enabledModels.length;
