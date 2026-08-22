@@ -1,4 +1,4 @@
-# pi-alibaba-models
+# pi-models-access
 
 The complete [`pi`](https://github.com/badlogic/pi-mono) extension set for Alibaba's model lineup — **Qwen 3.8 Max**, **Qwen 3.7 Max / Plus / Flash**, **Qwen 3.6 Plus / Flash**, **DeepSeek V4 Pro / Flash**, **Kimi K2.6 / K2.7**, **GLM-5.1 / 5.2**, **MiniMax M2.5**, and the rest of the catalog — **plus the official DeepSeek API provider** (Completions / Anthropic / Responses API modes, dynamic model list, balance query, image understanding). Native thinking-level support, both Anthropic- and OpenAI-shaped APIs (including the new OpenAI **Responses** API), International / China / US / Japan / Frankfurt endpoints, both Coding Plan subscriptions and pay-per-token Cloud keys.
 
@@ -27,17 +27,17 @@ The complete [`pi`](https://github.com/badlogic/pi-mono) extension set for Aliba
 
 ```bash
 # recommended
-pi install pi-alibaba-models
+pi install pi-models-access
 
 # explicit npm form (fallback if the bare name doesn't resolve)
-pi install npm:pi-alibaba-models
+pi install npm:pi-models-access
 
 # or from GitHub
-pi install git:github.com/Fornace/pi-alibaba-models
+pi install git:github.com/blueye-y/pi-models-access
 
 # or from a local checkout (development)
-git clone https://github.com/Fornace/pi-alibaba-models
-cd pi-alibaba-models && pi install .
+git clone https://github.com/blueye-y/pi-models-access
+cd pi-models-access && pi install .
 ```
 
 After install, restart `pi`. The extension registers two providers and a slash command on every boot.
@@ -48,7 +48,7 @@ After install, restart `pi`. The extension registers two providers and a slash c
 
 ```text
 1. /alibaba  →  "Reset all"      (wipes config, both auth entries, plan-models cache, alibaba-* enabledModels)
-2. pi remove pi-alibaba-models
+2. pi remove pi-models-access
 ```
 
 If you've already run `pi remove` and want to clean leftovers manually:
@@ -166,7 +166,7 @@ The Cloud provider mirrors the live catalog from Alibaba's native `GET /api/v1/m
 - **`sk-sp-` accidentally pasted into the Cloud slot** → run `/alibaba → Re-login Cloud`, then `/login → Alibaba Model Studio Coding Plan` and paste it there. (The login validators will also catch this and offer to redirect you.)
 - **DeepSeek hangs / times out** → make sure you're on the latest version of this extension; it forces DeepSeek to OpenAI-compat. If you customised plan endpoints, verify the OpenAI URL ends in `/compatible-mode/v1`.
 - **Plan picker shows models that 404 at request time** → your subscription tier may not include every advertised model. The picker shows whatever upstream advertises; the API tells you "model_not_found" only when you actually call it.
-- **`/alibaba` command doesn't appear** → `pi list` should show `pi-alibaba-models` (or whatever source you installed from) under "User packages". If absent, run `pi install pi-alibaba-models` again and restart `pi`.
+- **`/alibaba` command doesn't appear** → `pi list` should show `pi-models-access` (or whatever source you installed from) under "User packages". If absent, run `pi install pi-models-access` again and restart `pi`.
 
 ## Files
 
@@ -206,7 +206,7 @@ full capability surface:
 
 ### Quickstart
 
-1. `pi install pi-alibaba-models` (or run from a checkout) and restart `pi`.
+1. `pi install pi-models-access` (or run from a checkout) and restart `pi`.
 2. `/login → Use an API key → DeepSeek` and paste your key from
    [platform.deepseek.com/api_keys](https://platform.deepseek.com/api_keys) —
    or just export `DEEPSEEK_API_KEY` (the provider is registered with

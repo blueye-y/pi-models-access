@@ -11,6 +11,7 @@
 - **Model catalog**: deepseek-v4-flash / deepseek-v4-pro / deepseek-v4-flash-vision-exp with the documented 1M context and 384K max output, documented CNY pricing per M tokens, plus any ids `GET /models` returns — new models appear without an update.
 - **Auth**: `/login → Use an API key → DeepSeek` stores the key in `auth.json` (`deepseek` entry); `$DEEPSEEK_API_KEY` also works. Config lives in `~/.pi/agent/deepseek-config.json` (apiFormat, base URLs, vision toggle, context-window overrides).
 - **Extension-standards pass over the repo**: `extensions/deepseek.ts` follows the pi extension docs (async factory, `registerProvider` legacy config form, `registerCommand`, `registerTool`, `session_start` refresh, `ui.select/notify/confirm/input`); `extensions/alibaba.ts` auth helpers were tightened from `Record<string, any>` to a typed `AuthEntry` shape. Type-checked with `@earendil-works/pi-ai` and `typebox` added as devDependencies.
+- **Renamed the package to `pi-models-access`** (previously `pi-alibaba-models`): now published under the new name with the repo at `github.com/blueye-y/pi-models-access`. Install with `pi install pi-models-access`.
 
 ## 1.0.15
 
