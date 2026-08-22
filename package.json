@@ -1,6 +1,6 @@
 {
   "name": "pi-models-access",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Complete model providers for pi — Alibaba Model Studio (Plan subscription + Cloud pay-per-token, Anthropic + OpenAI + Responses API shapes, native thinking levels. Qwen 3.8/3.7/3.6, DeepSeek V4, Kimi K2.6/K2.7, GLM-5.1/5.2, MiniMax M2.5) and DeepSeek official API (Completions / Anthropic / Responses API modes, dynamic model list, balance query, vision).",
   "author": "Francesco Frapporti <effedue@gmail.com>",
   "license": "MIT",
@@ -51,7 +51,7 @@
       "extensions/alibaba.ts",
       "extensions/deepseek.ts"
     ],
-    "image": "https://fcskjxapefiqdclrvbtw.supabase.co/storage/v1/object/public/public-sentia/banners/pi-alibaba-models-banner.jpg"
+    "image": "https://raw.githubusercontent.com/blueye-y/pi-models-access/main/banner.jpg"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*"

@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.1
+
+- **Package banner now GitHub-hosted**: `pi.image` points to `raw.githubusercontent.com/blueye-y/pi-models-access/main/banner.jpg` (own repo) instead of the old Supabase URL on the original author's bucket. New banner art in `banner.jpg`.
+- **Repo cleanup**: removed the stale `graphify-out/` analysis artifacts (old-name references, original author's machine paths) and gitignored the directory.
+
 ## 1.1.0
 
 - **Official DeepSeek API provider** (`extensions/deepseek.ts`, `/deepseek`): implements the full official API surface from [api-docs.deepseek.com/zh-cn](https://api-docs.deepseek.com/zh-cn/) as a pi provider that overrides the built-in `deepseek` provider.
